@@ -82,38 +82,73 @@ static uint32_t rp2_log2_u32(uint32_t value) {
     return n;
 }
 
-static bool rp2_tx_pins_valid(uint8_t data_base, uint8_t lanes,
-                              uint8_t sck_pin) {
-    if (lanes == 0u || sck_pin >= 32u) {
-        return false;
-    }
-    if ((uint32_t)data_base + (uint32_t)lanes > 32u) {
-        return false;
-    }
-    if (sck_pin >= data_base &&
-        sck_pin < (uint8_t)(data_base + lanes)) {
-        return false;
-    }
-    return true;
-}
-
-static bool rp2_rx_pins_valid(uint8_t data_base, uint8_t lanes,
-                              uint8_t sck_pin) {
-    if (lanes == 0u || sck_pin >= 32u) {
-        return false;
-    }
-    if ((uint32_t)data_base + (uint32_t)lanes > 32u) {
-        return false;
-    }
-    if (sck_pin >= data_base &&
-        sck_pin < (uint8_t)(data_base + lanes)) {
-        return false;
-    }
-    return true;
-}
-
 static bool rp2_opt_pin_valid(int8_t pin) {
-    return pin == ML_RP2_PIN_NONE || (pin >= 0 && pin < 32);
+    return pin == ML_RP2_PIN_NONE ||
+           (pin >= 0 && (uint32_t)pin < (uint32_t)NUM_BANK0_GPIOS);
+}
+
+#if defined(PICO_PIO_USE_GPIO_BASE) && PICO_PIO_USE_GPIO_BASE
+#define ML_RP2_PIO_USE_BASE 1
+#else
+#define ML_RP2_PIO_USE_BASE 0
+#endif
+
+static bool rp2_pio_pins_valid(PIO pio, uint8_t data_base, uint8_t lanes,
+                               uint8_t sck_pin, uint8_t *base_out) {
+    if (!pio || lanes == 0u || data_base >= NUM_BANK0_GPIOS ||
+        sck_pin >= NUM_BANK0_GPIOS) {
+        return false;
+    }
+    const uint32_t data_end = (uint32_t)data_base + (uint32_t)lanes - 1u;
+    if (data_end >= NUM_BANK0_GPIOS) {
+        return false;
+    }
+    if (sck_pin >= data_base && sck_pin <= data_end) {
+        return false;
+    }
+    const uint32_t lo = (data_base < sck_pin) ? data_base : sck_pin;
+    const uint32_t hi = (data_end > sck_pin) ? data_end : sck_pin;
+    const bool base0 = hi <= 31u;
+    bool base16 = false;
+#if ML_RP2_PIO_USE_BASE
+    base16 = (lo >= 16u) && (hi < 48u);
+#endif
+    if (!base0 && !base16) {
+        return false;
+    }
+    if (base0 && base16) {
+        const uint current = pio_get_gpio_base(pio);
+        *base_out = (current == 16u) ? 16u : 0u;
+    } else {
+        *base_out = base16 ? 16u : 0u;
+    }
+    return true;
+}
+
+static uint32_t rp2_reverse_bits(uint32_t value, uint8_t bits) {
+    uint32_t out = 0;
+
+    for (uint8_t i = 0; i < bits; i++) {
+        out = (out << 1) | (value & 1u);
+        value >>= 1;
+    }
+    return out;
+}
+
+static uint8_t rp2_reverse_symbols_in_byte(uint8_t b, uint8_t lanes) {
+    switch (lanes) {
+    case 1:
+        return b;
+    case 2:
+        return (uint8_t)(((b & 0xAAu) >> 1) | ((b & 0x55u) << 1));
+    case 4:
+        return (uint8_t)((rp2_reverse_bits((uint32_t)(b >> 4), 4u) << 4) |
+                         rp2_reverse_bits((uint32_t)(b & 0x0Fu), 4u));
+    case 8:
+        return (uint8_t)rp2_reverse_bits((uint32_t)b, 8u);
+    default:
+        return b;
+    }
 }
 
 /* ======================================================================
@@ -128,7 +163,11 @@ static void pio_tx_emit_symbol(ml_rp2_pio_tx_t *ctx, uint32_t value,
                                uint8_t lanes) {
     uint32_t mask = pio_tx_lane_mask(lanes);
 
-    ctx->pack_word |= (value & mask) << ctx->pack_bits;
+    value &= mask;
+    if (ctx->reverse_lanes) {
+        value = rp2_reverse_bits(value, lanes);
+    }
+    ctx->pack_word |= value << ctx->pack_bits;
     ctx->pack_bits = (uint8_t)(ctx->pack_bits + lanes);
     if (ctx->pack_bits == 32u) {
         if (ctx->stage_words < ML_RP2_PIO_TX_STAGE_WORDS) {
@@ -318,9 +357,12 @@ ml_status_t ml_rp2_pio_tx_init(ml_rp2_pio_tx_t *ctx,
     pio_sm_config c;
     float sys_hz;
     float div;
-    uint32_t data_mask;
-    uint32_t pin_mask;
-    uint32_t pin_value;
+    uint8_t pio_base;
+    uint8_t old_base;
+    bool base_changed = false;
+    uint64_t data_mask;
+    uint64_t pin_mask;
+    uint64_t pin_value;
 
     if (!ctx || !cfg || !cfg->pio || !rp2_phy_basic_valid(&cfg->phy)) {
         return ML_ERR_INVALID;
@@ -329,7 +371,8 @@ ml_status_t ml_rp2_pio_tx_init(ml_rp2_pio_tx_t *ctx,
         return ML_ERR_INVALID;
     }
     lanes = rp2_iface_lanes(cfg->phy.iface);
-    if (!rp2_tx_pins_valid(cfg->data_base, lanes, cfg->sck_pin)) {
+    if (!rp2_pio_pins_valid(cfg->pio, cfg->data_base, lanes, cfg->sck_pin,
+                            &pio_base)) {
         return ML_ERR_INVALID;
     }
     if (!rp2_opt_pin_valid(cfg->cs_pin) ||
@@ -343,6 +386,8 @@ ml_status_t ml_rp2_pio_tx_init(ml_rp2_pio_tx_t *ctx,
     ctx->pio = cfg->pio;
     ctx->data_base = cfg->data_base;
     ctx->sck_pin = cfg->sck_pin;
+    ctx->pio_base = pio_base;
+    ctx->reverse_lanes = cfg->reverse_lanes;
     ctx->lanes = lanes;
     ctx->cs_pin = cfg->cs_pin;
     ctx->href_pin = cfg->href_pin;
@@ -365,6 +410,23 @@ ml_status_t ml_rp2_pio_tx_init(ml_rp2_pio_tx_t *ctx,
     ctx->sm = (uint)sm;
     sm_claimed = true;
 
+    dma = dma_claim_unused_channel(false);
+    if (dma < 0) {
+        pio_tx_cleanup(ctx, sm_claimed, prog_added, dma_claimed);
+        return ML_ERR_NOMEM;
+    }
+    ctx->dma_ch = dma;
+    dma_claimed = true;
+
+    old_base = (uint8_t)pio_get_gpio_base(cfg->pio);
+    if (old_base != pio_base) {
+        if (pio_set_gpio_base(cfg->pio, pio_base) != PICO_OK) {
+            pio_tx_cleanup(ctx, sm_claimed, prog_added, dma_claimed);
+            return ML_ERR_INVALID;
+        }
+        base_changed = true;
+    }
+
     idle_low = (cfg->phy.iface == ML_IF_DVP8) ? true
                                              : ((cfg->phy.spi_mode & 2u) == 0u);
     ctx->prog[0] = (uint16_t)(pio_encode_out(pio_pins, lanes) |
@@ -380,29 +442,19 @@ ml_status_t ml_rp2_pio_tx_init(ml_rp2_pio_tx_t *ctx,
 
     off = pio_add_program(cfg->pio, &ctx->program);
     if (off < 0) {
+        if (base_changed) {
+            (void)pio_set_gpio_base(cfg->pio, old_base);
+        }
         pio_tx_cleanup(ctx, sm_claimed, prog_added, dma_claimed);
         return ML_ERR_NOMEM;
     }
     ctx->offset = off;
     prog_added = true;
 
-    dma = dma_claim_unused_channel(false);
-    if (dma < 0) {
-        pio_tx_cleanup(ctx, sm_claimed, prog_added, dma_claimed);
-        return ML_ERR_NOMEM;
-    }
-    ctx->dma_ch = dma;
-    dma_claimed = true;
-
     for (uint8_t i = 0; i < lanes; i++) {
         pio_gpio_init(cfg->pio, (uint)(cfg->data_base + i));
     }
     pio_gpio_init(cfg->pio, cfg->sck_pin);
-    (void)pio_sm_set_consecutive_pindirs(cfg->pio, ctx->sm, cfg->data_base,
-                                         lanes, true);
-    (void)pio_sm_set_consecutive_pindirs(cfg->pio, ctx->sm, cfg->sck_pin, 1u,
-                                         true);
-
     if (cfg->cs_pin != ML_RP2_PIN_NONE) {
         gpio_init((uint)cfg->cs_pin);
         gpio_set_dir((uint)cfg->cs_pin, GPIO_OUT);
@@ -434,12 +486,24 @@ ml_status_t ml_rp2_pio_tx_init(ml_rp2_pio_tx_t *ctx,
     }
     sm_config_set_clkdiv(&c, div);
     sm_config_set_wrap(&c, (uint)off, (uint)(off + 2));
-    (void)pio_sm_init(cfg->pio, ctx->sm, (uint)off, &c);
-
-    data_mask = (((uint32_t)1u << lanes) - 1u) << cfg->data_base;
-    pin_mask = data_mask | (1u << cfg->sck_pin);
-    pin_value = idle_low ? 0u : (1u << cfg->sck_pin);
-    pio_sm_set_pins_with_mask(cfg->pio, ctx->sm, pin_value, pin_mask);
+    if (pio_sm_init(cfg->pio, ctx->sm, (uint)off, &c) != PICO_OK) {
+        pio_tx_cleanup(ctx, sm_claimed, prog_added, dma_claimed);
+        if (base_changed) {
+            (void)pio_set_gpio_base(cfg->pio, old_base);
+        }
+        return ML_ERR_INVALID;
+    }
+    /* 休止レベルを先に出力値へ入れてから出力許可を立てる。出力許可を
+     * 先に立てたり一度下ろしたりすると、モード 3（休止 High）の受信側が
+     * 余分な縁を拾う。 */
+    data_mask = (((uint64_t)1u << lanes) - 1u) << cfg->data_base;
+    pin_mask = data_mask | ((uint64_t)1u << cfg->sck_pin);
+    pin_value = idle_low ? 0u : ((uint64_t)1u << cfg->sck_pin);
+    pio_sm_set_pins_with_mask64(cfg->pio, ctx->sm, pin_value, pin_mask);
+    (void)pio_sm_set_consecutive_pindirs(cfg->pio, ctx->sm, cfg->data_base,
+                                         lanes, true);
+    (void)pio_sm_set_consecutive_pindirs(cfg->pio, ctx->sm, cfg->sck_pin, 1u,
+                                         true);
     pio_sm_set_enabled(cfg->pio, ctx->sm, true);
 
     ctx->initialized = true;
@@ -451,6 +515,11 @@ void ml_rp2_pio_tx_deinit(ml_rp2_pio_tx_t *ctx) {
         return;
     }
     pio_sm_set_enabled(ctx->pio, ctx->sm, false);
+    /* 出力許可を下ろしてピンを解放する（次の利用へ状態を残さない）。 */
+    (void)pio_sm_set_consecutive_pindirs(ctx->pio, ctx->sm, ctx->data_base,
+                                         ctx->lanes, false);
+    (void)pio_sm_set_consecutive_pindirs(ctx->pio, ctx->sm, ctx->sck_pin, 1u,
+                                         false);
     if (ctx->dma_ch >= 0) {
         dma_channel_abort((uint)ctx->dma_ch);
         dma_channel_unclaim((uint)ctx->dma_ch);
@@ -515,18 +584,27 @@ static void pio_rx_poll(void *vctx) {
         uint32_t word = ctx->rx_words[ctx->rd_word];
 
         if (ctx->lanes == 16u) {
-            uint8_t hi = (uint8_t)((word >> 8) & 0xFFu);
-            uint8_t lo = (uint8_t)(word & 0xFFu);
+            uint16_t sym = (uint16_t)(word & 0xFFFFu);
+            uint8_t hi, lo;
+            if (ctx->reverse_lanes) {
+                sym = (uint16_t)rp2_reverse_bits((uint32_t)sym, 16u);
+            }
+            hi = (uint8_t)(sym >> 8);
+            lo = (uint8_t)(sym & 0xFFu);
             if (ml_ring_free(&ctx->bytes) < 2u) {
                 return;
             }
             (void)ml_ring_put(&ctx->bytes, hi);
             (void)ml_ring_put(&ctx->bytes, lo);
         } else {
+            uint8_t b = (uint8_t)(word & 0xFFu);
+            if (ctx->reverse_lanes) {
+                b = rp2_reverse_symbols_in_byte(b, ctx->lanes);
+            }
             if (ml_ring_free(&ctx->bytes) < 1u) {
                 return;
             }
-            (void)ml_ring_put(&ctx->bytes, (uint8_t)(word & 0xFFu));
+            (void)ml_ring_put(&ctx->bytes, b);
         }
         ctx->rd_word = pio_rx_word_index(ctx->rd_word + 1u);
     }
@@ -618,6 +696,9 @@ ml_status_t ml_rp2_pio_rx_init(ml_rp2_pio_rx_t *ctx,
     uint32_t push_threshold;
     uint32_t ring_bytes;
     uint32_t ring_bits;
+    uint8_t pio_base;
+    uint8_t old_base;
+    bool base_changed = false;
     float div;
 
     if (!ctx || !cfg || !cfg->pio || !rp2_phy_basic_valid(&cfg->phy) ||
@@ -625,7 +706,8 @@ ml_status_t ml_rp2_pio_rx_init(ml_rp2_pio_rx_t *ctx,
         return ML_ERR_INVALID;
     }
     lanes = rp2_iface_lanes(cfg->phy.iface);
-    if (!rp2_rx_pins_valid(cfg->data_base, lanes, cfg->sck_pin)) {
+    if (!rp2_pio_pins_valid(cfg->pio, cfg->data_base, lanes, cfg->sck_pin,
+                            &pio_base)) {
         return ML_ERR_INVALID;
     }
 
@@ -634,6 +716,8 @@ ml_status_t ml_rp2_pio_rx_init(ml_rp2_pio_rx_t *ctx,
     ctx->pio = cfg->pio;
     ctx->data_base = cfg->data_base;
     ctx->sck_pin = cfg->sck_pin;
+    ctx->pio_base = pio_base;
+    ctx->reverse_lanes = cfg->reverse_lanes;
     ctx->lanes = lanes;
     ctx->dma_ch = -1;
     ctx->offset = -1;
@@ -656,38 +740,6 @@ ml_status_t ml_rp2_pio_rx_init(ml_rp2_pio_rx_t *ctx,
     ctx->sm = (uint)sm;
     sm_claimed = true;
 
-    idle_level = (cfg->phy.iface == ML_IF_DVP8)
-                     ? false
-                     : ((cfg->phy.spi_mode & 2u) != 0u);
-    cpha = (cfg->phy.iface == ML_IF_DVP8)
-               ? false
-               : ((cfg->phy.spi_mode & 1u) != 0u);
-
-    if (!cpha) {
-        ctx->prog[0] =
-            (uint16_t)pio_encode_wait_gpio(idle_level, cfg->sck_pin);
-        ctx->prog[1] =
-            (uint16_t)pio_encode_wait_gpio(!idle_level, cfg->sck_pin);
-    } else {
-        ctx->prog[0] =
-            (uint16_t)pio_encode_wait_gpio(!idle_level, cfg->sck_pin);
-        ctx->prog[1] =
-            (uint16_t)pio_encode_wait_gpio(idle_level, cfg->sck_pin);
-    }
-    ctx->prog[2] = (uint16_t)pio_encode_in(pio_pins, lanes);
-    ctx->program.instructions = ctx->prog;
-    ctx->program.length = 3;
-    ctx->program.origin = -1;
-    ctx->program.pio_version = 0;
-
-    off = pio_add_program(cfg->pio, &ctx->program);
-    if (off < 0) {
-        pio_rx_cleanup(ctx, sm_claimed, prog_added, dma_claimed);
-        return ML_ERR_NOMEM;
-    }
-    ctx->offset = off;
-    prog_added = true;
-
     dma = dma_claim_unused_channel(false);
     if (dma < 0) {
         pio_rx_cleanup(ctx, sm_claimed, prog_added, dma_claimed);
@@ -695,6 +747,58 @@ ml_status_t ml_rp2_pio_rx_init(ml_rp2_pio_rx_t *ctx,
     }
     ctx->dma_ch = dma;
     dma_claimed = true;
+
+    old_base = (uint8_t)pio_get_gpio_base(cfg->pio);
+    if (old_base != pio_base) {
+        if (pio_set_gpio_base(cfg->pio, pio_base) != PICO_OK) {
+            pio_rx_cleanup(ctx, sm_claimed, prog_added, dma_claimed);
+            return ML_ERR_INVALID;
+        }
+        base_changed = true;
+    }
+
+    idle_level = (cfg->phy.iface == ML_IF_DVP8)
+                     ? false
+                     : ((cfg->phy.spi_mode & 2u) != 0u);
+    cpha = (cfg->phy.iface == ML_IF_DVP8)
+               ? false
+               : ((cfg->phy.spi_mode & 1u) != 0u);
+    const uint32_t sck_rel = (uint32_t)cfg->sck_pin;
+
+    if (!cpha) {
+        ctx->prog[0] =
+            (uint16_t)pio_encode_wait_gpio(idle_level, sck_rel);
+        ctx->prog[1] =
+            (uint16_t)pio_encode_wait_gpio(!idle_level, sck_rel);
+        ctx->prog[2] = (uint16_t)pio_encode_in(pio_pins, lanes);
+        ctx->program.length = 3;
+    } else {
+        /* CPHA=1 は休止レベルへ戻る縁でサンプルする。開始時に線がまだ
+         * 休止レベルに落ち着いていない場合、いきなりサンプルして余分な
+         * 1 記号を読まないよう、最初に休止レベルを待つ。 */
+        ctx->prog[0] =
+            (uint16_t)pio_encode_wait_gpio(idle_level, sck_rel);
+        ctx->prog[1] =
+            (uint16_t)pio_encode_wait_gpio(!idle_level, sck_rel);
+        ctx->prog[2] =
+            (uint16_t)pio_encode_wait_gpio(idle_level, sck_rel);
+        ctx->prog[3] = (uint16_t)pio_encode_in(pio_pins, lanes);
+        ctx->program.length = 4;
+    }
+    ctx->program.instructions = ctx->prog;
+    ctx->program.origin = -1;
+    ctx->program.pio_version = 0;
+
+    off = pio_add_program(cfg->pio, &ctx->program);
+    if (off < 0) {
+        if (base_changed) {
+            (void)pio_set_gpio_base(cfg->pio, old_base);
+        }
+        pio_rx_cleanup(ctx, sm_claimed, prog_added, dma_claimed);
+        return ML_ERR_NOMEM;
+    }
+    ctx->offset = off;
+    prog_added = true;
 
     for (uint8_t i = 0; i < lanes; i++) {
         pio_gpio_init(cfg->pio, (uint)(cfg->data_base + i));
@@ -710,8 +814,24 @@ ml_status_t ml_rp2_pio_rx_init(ml_rp2_pio_rx_t *ctx,
     sm_config_set_fifo_join(&c, PIO_FIFO_JOIN_RX);
     div = (cfg->clkdiv <= 0.0f) ? 1.0f : cfg->clkdiv;
     sm_config_set_clkdiv(&c, div);
-    sm_config_set_wrap(&c, (uint)off, (uint)(off + 2));
-    (void)pio_sm_init(cfg->pio, ctx->sm, (uint)off, &c);
+    if (!cpha) {
+        sm_config_set_wrap(&c, (uint)off, (uint)(off + 2));
+    } else {
+        /* 先頭の休止待ちは一度だけ。wrap は !idle→idle→in の 3 命令に戻す。 */
+        sm_config_set_wrap(&c, (uint)(off + 1), (uint)(off + 3));
+    }
+    if (pio_sm_init(cfg->pio, ctx->sm, (uint)off, &c) != PICO_OK) {
+        pio_rx_cleanup(ctx, sm_claimed, prog_added, dma_claimed);
+        if (base_changed) {
+            (void)pio_set_gpio_base(cfg->pio, old_base);
+        }
+        return ML_ERR_INVALID;
+    }
+    /* 前の用途（同じ PIO の送信など）で残った出力許可を確実に下ろす。 */
+    (void)pio_sm_set_consecutive_pindirs(cfg->pio, ctx->sm, cfg->data_base,
+                                         lanes, false);
+    (void)pio_sm_set_consecutive_pindirs(cfg->pio, ctx->sm, cfg->sck_pin, 1u,
+                                         false);
 
     ring_bytes = ML_RP2_PIO_RX_RING_WORDS * 4u;
     ring_bits = rp2_log2_u32(ring_bytes);

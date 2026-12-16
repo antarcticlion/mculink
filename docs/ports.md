@@ -108,15 +108,23 @@ DVP8 は PCLK アイドル Low、立上りでデータを出す。
 
 | API | 方式 | 幅 | 備考 |
 |---|---|---|---|
-| `ml_rp2_pio_tx_*` | PIO + DMA | X1/X2/X4/X8/X16、DVP8 | 1 シンボル 3 PIO サイクル。`clock_hz` ≤ `clk_sys/3` |
-| `ml_rp2_pio_rx_*` | PIO + DMA リング | X1/X2/X4/X8/X16、DVP8 | 外部 SCK をサンプリング。`clkdiv` 既定 1.0 |
+| `ml_rp2_pio_tx_*` | PIO + DMA | X1/X2/X4/X8/X16、DVP8 | 1 シンボル 3 PIO サイクル。`clock_hz` ≤ `clk_sys/3`。`reverse_lanes` 可 |
+| `ml_rp2_pio_rx_*` | PIO + DMA リング | X1/X2/X4/X8/X16、DVP8 | 外部 SCK をサンプリング。`clkdiv` 既定 1.0。`reverse_lanes` 可 |
 | `ml_rp2_native_tx_*` | ハードウェア SPI + DMA | X1（`word_bits` 8/16） | 任意で CS を Low 固定 |
 | `ml_rp2_native_rx_*` | ハードウェア SPI スレーブ + DMA リング | X1（`word_bits` 8/16） | CS ピン必須（外で Low 固定でも可） |
 
 - **幅の選び方**: PIO の `ml_rp2_pio_tx_cfg_t` / `ml_rp2_pio_rx_cfg_t` の `phy.iface` で
-  `ML_IF_SPI_X1`〜`ML_IF_SPI_X16` または `ML_IF_DVP8` を選ぶ。PIO は 1 プログラム 3 命令で、
-  1 シンボルごとにデータを出し、SCK をアクティブ→アイドルとトグルする。
-  SPI モード 0〜3 は `phy.spi_mode` の CPOL/CPHA で切り替える。
+  `ML_IF_SPI_X1`〜`ML_IF_SPI_X16` または `ML_IF_DVP8` を選ぶ。PIO TX は 1 プログラム
+  3 命令、RX は 3 命令（CPHA=1 は開始時の休止待ちを入れた 4 命令）で、1 シンボルごとに
+  データを出し、SCK をアクティブ→アイドルとトグルする。SPI モード 0〜3 は
+  `phy.spi_mode` の CPOL/CPHA で切り替える。`reverse_lanes = true` にするとデータ線の
+  並びを逆にする（lane 0 が最も高いピン。GP14.. と GP33.. を逆順に配線したときなど）。
+- **TX 初期化**: 最初に休止レベルを出力値へ入れ、そのあとで出力許可を立てる。開始時の
+  一瞬の 0 をモード 3（休止 High）の受信側が余分なクロック縁として拾わないようにするため。
+  `ml_rp2_pio_tx_deinit()` は出力許可を下ろしてピンを解放する。
+- **RX 初期化**: データ線と SCK を入力にするため、PIO の出力許可を明示的に下ろす
+  （同じ PIO の送信で残った設定を持ち越さない）。CPHA=1 は最初に休止レベルを待ってから
+  アクティブ→休止の縁でサンプルする。
 - **PIO TX**: バイトを 32bit のシンボル列（X16 なら 16bit×2）へ詰め、64 ワードのステージから
   DMA で PIO の TX FIFO へ流す。PIO は 1 ワード 32bit を必ず送り切るので、フレーム末の
   32bit に満たない部分は `flush()` が 0 で詰める。受信側の PIO は 8bit（X16 は 16bit）ごとに
@@ -136,14 +144,20 @@ DVP8 は PCLK アイドル Low、立上りでデータを出す。
 - **PIO とネイティブの混在**: どちらも同じバイトストリームなので、
   送信をネイティブ X1・受信を PIO X1 のように混ぜてもよい。X2 以上は PIO を使う。
   両方向で別々の SPI インスタンス（例: TX に spi0、RX に spi1）を用意すること。
-- **制約**: PIO のピンは 0..31 から選び、PIO の gpio base は 0 のまま。RP2350B は
-  48 GPIO あるが、このポートの PIO は 0..31 のピンだけを使う（RP2350B2 などの
-  ボードでは 0..31 から配線する）。コンテキストは
+- **制約**: PIO のピンは 0..`NUM_BANK0_GPIOS-1`（RP2040/RP2350A は 0..29、RP2350B は
+  0..47）から選ぶ。RP2350B の PIO は 1 インスタンスにつき 0..31 または 16..47 の窓だけを
+  使えるので、選んだピンに収まる GPIO base を初期化時に設定する。同じ PIO で両方の窓の
+  ピンを混ぜることはできない（別の PIO を使う）。ほかのプログラムが載っていて base を
+  切り替えられないときは `ML_ERR_INVALID` を返す。コンテキストは
   static / グローバルに置く（PIO RX とネイティブ RX は DMA リング用に
   512 / 256 バイト境界へ合わせた配列を持つ）。PIO RX のリングは
   `ML_RP2_PIO_RX_RING_WORDS`、ネイティブ RX は `ML_RP2_NATIVE_RX_BUF_BYTES` で
   2 のべき乗の範囲で変更できる。PIO 受信の DMA はリングへ上書きするので、
   フロー制御線（RX_READY/TX_READY）を必ず使うか、ポーリング間隔を短くすること。
+- **実機確認**: 2026-12-17、RP2350B2（WeAct Studio RP2350B Core）で GP14..23 ↔ GP33..24 の
+  10 本逆順ループバックを使い、PIO の X1/X2/X4/X8 × SPI モード 0〜3（両方向）、
+  `reverse_lanes`、DVP8 ループバック、全二重 X4 リンク（モード 0〜3）を確認した。
+  RP2040 と、34..47 番ピンを個別に使う配線は未確認（base 16 のピン 32/33 は確認済み）。
 - **フロー制御**: コアの `ml_flow_ops_t` に GPIO の `set_rx_ready` / `get_tx_ready` を渡す。
   受信ドライバの `free_space()` は、ユーザーリングだけでなく DMA ワードリングと
   未変換ワードも含めて空きを返す。

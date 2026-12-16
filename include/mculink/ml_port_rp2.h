@@ -13,8 +13,13 @@
  * 呼び出し側のバッファを長く保持しなくてよい。受信は内部リングに
  * 溜めて read() で取り出す。
  *
- * PIO ポートを使うときは、ピンを 0..31 の範囲から選び、PIO の gpio base を
- * 0 のままにすること。コンテキストは static / グローバルに置くこと
+ * PIO ポートを使うときは、ピンを 0..NUM_BANK0_GPIOS-1（RP2040/RP2350A は 0..29、
+ * RP2350B は 0..47）から選ぶ。RP2350B の PIO は 1 インスタンスにつき 0..31 か
+ * 16..47 のどちらかの窓だけを使えるので、初期化時に必要な GPIO base を設定する
+ * （同じ PIO で両方の窓のピンを使うことはできない。別の PIO を使うこと）。
+ * `reverse_lanes = true` にすると、データ線の並びを逆にする（lane 0 が最も高いピン。
+ * GP14..の並びが GP33..の並びへ反対向きに配線されているときなど）。
+ * コンテキストは static / グローバルに置くこと
  * （DMA のリング用に境界へ合わせた配列を持っている）。 */
 
 #include "hardware/pio.h"
@@ -54,6 +59,7 @@ typedef struct {
     int8_t cs_pin;      /* 任意。指定すると初期化時に Low に固定する */
     int8_t href_pin;    /* DVP のとき任意。指定すると High に固定する */
     int8_t vsync_pin;   /* DVP のとき任意。初期化時に Low */
+    bool reverse_lanes; /* true ならデータ線の並びを逆にする */
     ml_phy_config_t phy;
 } ml_rp2_pio_tx_cfg_t;
 
@@ -65,6 +71,8 @@ typedef struct {
     int offset;
     uint8_t data_base;
     uint8_t sck_pin;
+    uint8_t pio_base;
+    bool reverse_lanes;
     uint8_t lanes;
     int8_t cs_pin;
     int8_t href_pin;
@@ -101,6 +109,7 @@ typedef struct {
     uint8_t *buf; /* 受信バイトのリング。有効容量は buf_size - 1 */
     size_t buf_size;
     float clkdiv; /* サンプリング用 PIO クロック分周。0 なら 1.0 */
+    bool reverse_lanes; /* true ならデータ線の並びを逆にする */
 } ml_rp2_pio_rx_cfg_t;
 
 typedef struct {
@@ -111,9 +120,11 @@ typedef struct {
     int offset;
     uint8_t data_base;
     uint8_t sck_pin;
+    uint8_t pio_base;
+    bool reverse_lanes;
     uint8_t lanes;
 
-    uint16_t prog[3];
+    uint16_t prog[4];
     pio_program_t program;
 
     int dma_ch;

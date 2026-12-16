@@ -17,8 +17,9 @@ Dual / Quad / Octal / 16bit 幅（X16）の SPI 風転送と、8bit パラレル
 > CVITEK スモールコア（Milk-V Duo/Duo 256M/Duo S）ポート、
 > Luckfox（Linux spidev）ポート、AG32 ファブリック用 RTL（X1〜X16）と
 > C レジスタポートを実装済み。
-> **ホスト / Pico SDK でのビルド確認のみ**で、実機・テストはまだありません
-> （ESP32 ポートは ESP-IDF でのビルドもまだ）。
+> RP2350B2 実機で PIO の X1/X2/X4/X8（SPI モード 0〜3、両方向）、`reverse_lanes`、
+> DVP8 ループバック、全二重 X4 リンク（モード 0〜3）を確認済み。
+> それ以外のポートと RP2040 はビルド確認のみ（実機は未確認）。
 
 ## 設計の考え方
 
