@@ -14,7 +14,9 @@ Dual / Quad / Octal / 16bit 幅（X16）の SPI 風転送と、8bit パラレル
 
 > 現状: コア、ソフトウェアポート、RP2040/RP2350 ポート（PIO とネイティブ SPI）、
 > CH32V / STM32 / AT32 のレジスタ SPI ポート、ESP32（ESP-IDF）ポート、
-> AG32 ファブリック用 RTL（X1〜X16）と C レジスタポートを実装済み。
+> CVITEK スモールコア（Milk-V Duo/Duo 256M/Duo S）ポート、
+> Luckfox（Linux spidev）ポート、AG32 ファブリック用 RTL（X1〜X16）と
+> C レジスタポートを実装済み。
 > **ホスト / Pico SDK でのビルド確認のみ**で、実機・テストはまだありません
 > （ESP32 ポートは ESP-IDF でのビルドもまだ）。
 
@@ -178,6 +180,8 @@ src/core/                         CRC32、リング、フレーム、リンク�
 src/ports/soft/                   ソフトウェア GPIO ポート（全幅 + DVP）
 src/ports/rp2/                    RP2040/RP2350 の PIO / ネイティブ SPI ポート
 src/ports/spi_reg/                CH32V / STM32 / AT32 共通レジスタ SPI ポート
+src/ports/cvitek/                 Milk-V スモールコア（SPI マスター TX + Octal RX）
+src/ports/luckfox/                Luckfox Pico / Lyra（Linux spidev）
 src/ports/esp32/                  ESP-IDF SPI ポート
 src/ports/ag32/                   AG32 レジスタアクセス C ポート
 rtl/ag32/                         AG32 ファブリック用 RTL（X1〜X16）

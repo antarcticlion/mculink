@@ -4,6 +4,7 @@ project(mculink VERSION 0.1.0 LANGUAGES C)
 option(MCULINK_WERROR "Treat compiler warnings as errors" OFF)
 option(MCULINK_BUILD_SOFT_PORT "Build the portable software GPIO port" ON)
 option(MCULINK_RP2_PORT "Build the RP2040/RP2350 port (requires Pico SDK targets)" OFF)
+option(MCULINK_LUCKFOX_PORT "Build the Luckfox/Linux spidev port" OFF)
 
 set(MCULINK_CORE_SOURCES
     src/core/ml_crc32.c
@@ -12,6 +13,7 @@ set(MCULINK_CORE_SOURCES
     src/core/ml_link.c
     src/ports/ag32/ml_port_ag32.c
     src/ports/spi_reg/ml_port_spi_reg.c
+    src/ports/cvitek/ml_port_cvitek.c
 )
 
 set(MCULINK_SOURCES ${MCULINK_CORE_SOURCES})
@@ -30,6 +32,25 @@ target_include_directories(mculink
 )
 
 target_compile_features(mculink PUBLIC c_std_11)
+
+if(MCULINK_LUCKFOX_PORT)
+    find_package(Threads REQUIRED)
+    add_library(mculink_luckfox STATIC
+        src/ports/luckfox/ml_port_luckfox.c
+    )
+    add_library(mculink::luckfox ALIAS mculink_luckfox)
+    target_link_libraries(mculink_luckfox PUBLIC mculink Threads::Threads)
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        set(MCULINK_LUCKFOX_WARNINGS -Wall -Wextra -Wpedantic)
+        if(MCULINK_WERROR)
+            list(APPEND MCULINK_LUCKFOX_WARNINGS -Werror)
+        endif()
+        set_source_files_properties(
+            src/ports/luckfox/ml_port_luckfox.c
+            PROPERTIES COMPILE_OPTIONS "${MCULINK_LUCKFOX_WARNINGS}"
+        )
+    endif()
+endif()
 
 if(MCULINK_RP2_PORT)
     add_library(mculink_rp2 STATIC

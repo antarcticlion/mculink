@@ -206,6 +206,72 @@ AG32 のファブリックに X1〜X16 の送受信 PHY を実装した RTL と�
 - 割り込み/DMA はまだ使っていない。高速化は次段で DMA を足す。
 - ホストでの構文チェック・レジスタモック試験は実施済み（実機は未確認）。
 
+### CVITEK（Milk-V Duo / Duo 256M / Duo S のスモールコア）
+
+`include/mculink/ml_port_cvitek.h` / `src/ports/cvitek/ml_port_cvitek.c`。
+CV1800B / SG2002 / SG2000 のスモールコア（C906 @700MHz）をベアメタル／
+FreeRTOS なしで使う前提のポート。
+
+- **TX（`ml_cvitek_spi_tx_*`）**: 内蔵 SPI マスター（DesignWare APB SSI 互換）を
+  送信専用で使う。X1、8bit / 16bit フレーム、SPI モード 0..3。
+  `spi_base` は SPI2 = `ML_CVITEK_SPI2_BASE`（Duo / Duo 256M のヘッダ側）または
+  SPI3 = `ML_CVITEK_SPI3_BASE`（Duo S の J3）。`ref_clk_hz` は 187.5MHz か 100MHz。
+  `CTRLR0` を TMOD=送受信・FRF=Motorola SPI にして RX FIFO は `poll()` で読み捨てる。
+  FIFO は 8 段なので、送信ステージ用小リングを経由して TXE のたびに DR へ書く。
+  16bit フレームの端数 1 バイトは `flush()` で下位 0 詰め。
+- **RX（`ml_cvitek_octal_rx_*`）**: CVITEK の SPI はマスター専用なので、RX は
+  **GPIO ポート 1 本を 8bit パラレル（Octal 風）でポーリングするソフトスレーブ**。
+  `gpio_port_base` に GPIOB（`ML_CVITEK_GPIOB_BASE`）など、`data_masks[8]` に
+  lane 0..7 のビットマスク、`sck_mask` にクロックのビットを渡す。
+  `poll()` は `EXT_PORTA`（+0x50）を 1 回読み、SCK の有効エッジなら
+  8 データ線をまとめて 1 バイトに直してリングへ入れる。
+  SCK と 8 データ線を同じ GPIO ポートに集めると 1 回の MMIO 読みで済む。
+  ピンの GPIO 機能切替と pinmux はボード初期化で先に行う。DDR は init で入力に落とす。
+- **Duo S の J3（3.3V）の配線例**:
+  - Duo→sgnano: SPI3 の B15（SCK, 23ピン）＋ B13（SDO, 19ピン）
+  - sgnano→Duo: 残りの GPIOB 9 本（B11, B12, B14, B16, B18, B19, B20, B21, B22）を
+    8 データ + SCK の Octal RX に。`data_masks` で lane へ割り当てる
+  - フロー制御: J3 の空き A ポート GPIO 2 本（例 A18/A19）
+  - **J4 は 1.8V なので使わない**。J3 の 3.3V 側だけで組む
+- **sgnano 側との組み合わせ**: sgnano の PIO2 で TX の Octal X8（RP2350 の
+  `ml_rp2_pio_tx_*`）と RX の X1（`ml_rp2_pio_rx_*`）を使う。C ボードは空きが
+  GP34〜41 の 8 本しかないため Octal TX（8 データ + SCK）に足りない。F ボードか、
+  C ボードでは Quad X4 に落とす／MIDI・ADC のピンを譲る必要がある。
+- **速度の目安**: 10Mbit/s（= 1.25MB/s）なら Octal RX の SCK は約 1.25MHz。
+  C906 @700MHz のポーリングで余裕。10MB/s（SCK 約 10MHz）は専用ループと
+  Linux 側への処理分離が要る。
+- Linux（大コア）との共有は、スモールコアに割り当てた DDR 領域（既定 768KB 程度）に
+  リングを置き、メールボックスはドアベルに使う。この共有メモリ層はまだライブラリに
+  含めていない（アプリ側で用意）。
+- ホストでのビルド確認とレジスタモック試験は実施済み（実機は未確認）。
+
+### Luckfox Pico / Luckfox Lyra（Linux spidev）
+
+`include/mculink/ml_port_luckfox.h` / `src/ports/luckfox/ml_port_luckfox.c`。
+Linux の spidev を使うポートで、Luckfox Pico（RV1103 / RV1106）と
+Luckfox Lyra（RK3506G2）の両方で使う想定。CMake で `-DMCULINK_LUCKFOX_PORT=ON`
+にすると `mculink_luckfox` ターゲットができる（pthread が必要）。
+
+- **TX（`ml_luckfox_tx_*`）**: マスター側の `/dev/spidevX.Y` を O_RDWR で開き、
+  mode / 8bit / 速度を ioctl で設定。`write()` は `SPI_IOC_MESSAGE(1)` で
+  転送完了まで待つ（最大 4KB ずつ、残りはコアが再呼び出し）。X1・8bit のみ。
+- **RX（`ml_luckfox_rx_*`）**: スレーブ側の `/dev/spidevX.Y` をバックグラウンドの
+  pthread が繰り返し `SPI_IOC_MESSAGE(1)` で受信し、リングへ積む。
+  リングは SPSC の `ml_ring_t`。chunk 長は既定 2048 バイト
+  （`ML_LUCKFOX_RX_CHUNK_BYTES` または設定で変更）。
+- **必要なカーネル・デバイスツリー**: Luckfox の SDK で
+  `CONFIG_SPI_SLAVE`、Rockchip SPI slave 対応（`spi-rockchip-slave`／ベンダパッチ）、
+  スレーブ側の device tree に `spi-slave;` と `rockchip,spidev` の子ノードが必要。
+  マスター用とスレーブ用で別の SPI コントローラ（例: マスター spi0、スレーブ spi1）を
+  使う。スレーブは CS の区切りでトランザクションが切れるので、マスター側は送信ごとに
+  CS を切り替えること。
+- **対象チップの SPI**: RV1103/RV1106 は SPI0/SPI1 の 2 本、RK3506 は SPI0/1
+  （master/slave 両対応）と SPI2（slave 専用）の 3 本。どちらも Linux の
+  Cortex-A7 側から spidev で見る。Lyra の Cortex-M0 側でベアメタルに動かす
+  専用ポートはまだ無い（CPU 負荷を下げたいときの将来案）。
+- フロー制御線はこのポートに含めない（必要なら `ml_flow_ops_t` を別途用意）。
+- ホスト Linux のヘッダでコンパイル確認済み。実機での確認はまだ。
+
 ### ESP32 / ESP32-S3
 
 `include/mculink/ml_port_esp32.h` / `src/ports/esp32/ml_port_esp32.c`。
