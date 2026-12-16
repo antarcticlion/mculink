@@ -1,0 +1,33 @@
+# Build directories
+build/
+cmake-build-*/
+CMakeCache.txt
+CMakeFiles/
+CMakeScripts/
+Testing/
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+CTestTestfile.cmake
+_deps/
+CMakeUserPresets.json
+
+# Object / binary artifacts
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.elf
+*.bin
+*.hex
+*.uf2
+*.map
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+*~
+*.bak
+*.BAK
