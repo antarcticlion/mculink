@@ -148,14 +148,19 @@ DVP8 は PCLK アイドル Low、立上りでデータを出す。
 
 ### CH32V（CH32V203 / CH32V307 など）
 
-- ハードウェア SPI は X1 の送信マスター、または X1 受信スレーブに使う。
-  WCH の SPI は 8/16bit のデータフレームを選べるので、`word_bits = 16` はそのまま使える。
-- 受信スレーブをハードウェア SPI で使うときは CS を付けるか、GPIO 割り込みで
-  SCK エッジを拾ってソフトウェアでバイト化する（ch32fun / WCH SDK の EXTI）。
-- Dual/Quad/Octo/X16 を並列 GPIO + DMA で出す場合は、GPIO ポートの書き込みと
-  タイマー/DMA でクロックを作る。CH32V203 は PIO が無いので、
-  高速な多線幅は GPIO ポート操作 + タイマー（または SPI の 16bit フレームで妥協）。
-- フロー線は GPIO 出力/入力。`ml_soft_flow_ops()` 用の薄いフックを書く。
+`include/mculink/ml_port_ch32v.h`。実体は `ml_port_spi_reg.h` / `src/ports/spi_reg/` の
+共通レジスタ SPI(X1) ポートで、WCH のヘッダには依存しない。
+
+- 対応: CH32V20x/30x の SPI（CTLR1/CTLR2/STATR/DATAR、CPHA/CPOL/MSTR/BR/SPE/DFF/SSM/SSI の並び）。
+- `spi_base` に `(void *)(uintptr_t)SPI1_BASE` など、`pclk_hz` に APB クロックを渡す。
+  ペリフェラルクロックの有効化と SCK/MOSI（RX は RX ピン）の AF 設定はボード側で行う。
+- TX はマスター送信専用（ソフトウェア NSS=High）。送信ステージのリングへ `write()` が積み、
+  `poll()` が TXE を見て DATAR へ出し、RXNE を読み捨てる。RX はスレーブ受信専用
+  （ソフトウェア NSS=Low 固定）で、`poll()` が RXNE を読んでリングへ入れる。
+- 8bit / 16bit フレーム（DFF）に対応。16bit の TX 端数 1 バイトは `flush()` で下位 0 詰め。
+- 割り込みや DMA はまだ使わず、`ml_link_poll()` のたびにハードウェアの浅いバッファを
+  出し入れする。高レートでは DMA 版を追加する余地がある。
+- ホストでの構文チェック・レジスタモック試験は実施済み（実機は未確認）。
 
 ### AG32（AG32VF303CCT など）
 
@@ -186,27 +191,36 @@ AG32 のファブリックに X1〜X16 の送受信 PHY を実装した RTL と�
 
 ### AT32 / STM32 系
 
-- STM32 の SPI（または AT32 の SPI）は X1 の送信マスター、受信スレーブに使う。
-  8/16bit フレームに対応する。ハードウェア SPI スレーブは CS を付けるか、
-  NSS をソフトウェアで管理する。
-- QuadSPI / OctoSPI を持つ品種は X4/X8 のハードウェア候補。DCMI（STM32）や
-  カメラインタフェース（AT32 の一部）は DVP8 の受信に使える。
-- DVP8 の送信側は GPIO ポート + タイマー/DMA。受信は DCMI の連続モードか、
-  GPIO 割り込み + ソフトウェアポート。
-- フロー線は GPIO + EXTI（受信準備の変化を割り込みにするなら）。
-  HAL/LL のどちらでも、`write()` / `read()` のコールバックを束ねる薄いポートを書く。
+`include/mculink/ml_port_stm32.h` と `include/mculink/ml_port_at32.h`。
+どちらも `ml_port_spi_reg.h` の共通実装（SPI v1/v2 のレジスタ配置）を包んだもの。
 
-### ESP32 / ESP32-S3 など
+- 対応: STM32F0/F1/F3/F4/L4/G4 など、AT32F4 系などで、CR1/CR2/SR/DR と
+  CPHA/CPOL/MSTR/BR/SPE/DFF/SSM/SSI、SR の RXNE/TXE/BSY が共通の SPI。
+  STM32H7 の新しい SPI や、QuadSPI/OctoSPI、AT32 の QSPI、DCMI/LCD パラレルは対象外。
+- `spi_base` に `(void *)(uintptr_t)SPI1_BASE` など、`pclk_hz` に APB クロックを渡す。
+  RCC/CRM のクロック有効化と GPIO の AF 設定はボード側で行う。
+- TX はソフトウェア NSS=High のマスター送信専用、RX はソフトウェア NSS=Low のスレーブ受信専用。
+  8bit / 16bit フレーム、`poll()` による送受信、TX ステージ用リングと RX リング。
+- 割り込み/DMA はまだ使っていない。高速化は次段で DMA を足す。
+- ホストでの構文チェック・レジスタモック試験は実施済み（実機は未確認）。
 
-- ESP-IDF の `spi_master`（送信専用）と `spi_slave`（受信専用）を 2 本の SPI に割り当てる。
-  ESP32 の SPI は Dual/Quad モードを持つが、汎用の送信専用リンクとして使う場合は
-  コマンド/アドレス付きのフラッシュ用プロトコルに引きずられないよう、
-  `spi_master` の 1 線モードか、LCD/CAM 用の並列パラレル出力を使うのが安全。
-- ESP32-S3 の LCD_CAM ペリフェラルは DVP のカメラ入力（8bit + PCLK/HREF/VSYNC）を持ち、
-  DVP8 の受信にそのまま使える。DVP の送信は LCD の並列 8bit 出力 + PCLK で作れる。
-- フロー線は GPIO。ESP-IDF の `gpio_get_level` / `gpio_set_level` をフックにする。
-- ESP32 は SPI が 2〜4 本あるが、`spi_slave` と `spi_master` を同時に使うときは
-  DMA チャネルと割り込みの優先度に注意する。
+### ESP32 / ESP32-S3
+
+`include/mculink/ml_port_esp32.h` / `src/ports/esp32/ml_port_esp32.c`。
+ESP-IDF の `spi_master`（TX 専用マスター）と `spi_slave`（RX 専用スレーブ）を使う。
+
+- 対応: X1 の 8bit バイトストリームのみ。TX は送信ステージのリングから 256 バイトずつ
+  非同期トランザクション（`spi_device_queue_trans`）で出し、`poll()` で完了を回収する。
+- RX は `spi_slave` のトランザクションで受け、完了ごとに 256 バイトのバッファから
+  ユーザーリングへ写して次のトランザクションを張り直す。
+- **CS が必要**（ESP-IDF の SPI スレーブは CS のエッジでトランザクションを区切る）。
+  CS を付けない連続ストリームで使う場合は、GPIO フックのソフトウェアポートを使うこと。
+- ESP32-S3 は LCD_CAM の DVP カメラ入力があるが、このポートではまだ使っていない。
+  DVP はソフトウェアポートで受けるか、今後の専用ポートで対応する。
+- ESP-IDF の実機ビルドはまだ（この環境に ESP-IDF がない）。コンポーネントの
+  `REQUIRES` に `esp_driver_spi` / `esp_driver_gpio`（古い IDF は `driver`）を入れる。
+- ESP32-WROVER（ESP32 無印）と ESP32-S3 開発ボードのどちらも同じ C API で使える。
+  S3 の SPI は本数・DMA チャネルに余裕があるので、TX/RX で別ホストを使う。
 
 ## 4. DVP を受信専用スレーブの代わりに使うとき
 

@@ -11,6 +11,7 @@ set(MCULINK_CORE_SOURCES
     src/core/ml_frame.c
     src/core/ml_link.c
     src/ports/ag32/ml_port_ag32.c
+    src/ports/spi_reg/ml_port_spi_reg.c
 )
 
 set(MCULINK_SOURCES ${MCULINK_CORE_SOURCES})
