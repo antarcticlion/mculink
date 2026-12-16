@@ -101,18 +101,50 @@ DVP8 は PCLK アイドル Low、立上りでデータを出す。
 
 ### RP2350 / RP2040
 
-- ハードウェア SPI は X1 の送信マスター、または X1 の受信スレーブに使う。
-  送信は `spi_write16_blocking` 相当を DMA にして、TX FIFO の空きで `write()` の受領数を決める。
-  受信スレーブは RP2040 のハードウェア SPI スレーブが CS の扱いに癖があるので、
-  PIO の連続サンプル（`in pins, 1` を SCK エッジで回し、autopush でバイト化、RX FIFO/DMA）が素直。
-- X2/X4/X8/X16 と DVP は PIO + DMA で実装できる。
-  TX は OSR から `lanes` 本を `out pins` し、side-set で SCK を出す。
-  RX は `in pins, lanes` を PCLK/SCK で回し、シフタで 8bit に詰めて DMA リングへ。
-  PIO の FIFO は浅いので、RX は DMA リングを深めに取り、フロー線で止める。
-- RP2350 は PIO の命令数・GPIO 数に余裕がある。RP2040 も PIO 2 ブロックあるので、
-  1 方向に 1 ブロック使えば 2 方向を同時に回せる。
-- フロー線は GPIO 入力（TX_READY を読む）と GPIO 出力（RX_READY を書く）。
-  必要なら GPIO 割り込みで `ml_soft_rx_clock_isr()` の代わりに PIO の RX FIFO を起こす。
+`include/mculink/ml_port_rp2.h`、`src/ports/rp2/`。CMake で
+`-DMCULINK_RP2_PORT=ON` にすると `mculink_rp2` ターゲットができ、Pico SDK の
+`hardware_pio` / `hardware_spi` / `hardware_dma` にリンクする。PIO とネイティブの
+どちらも「TX 専用マスター」「RX 専用スレーブ」の 2 系統を用意している。
+
+| API | 方式 | 幅 | 備考 |
+|---|---|---|---|
+| `ml_rp2_pio_tx_*` | PIO + DMA | X1/X2/X4/X8/X16、DVP8 | 1 シンボル 3 PIO サイクル。`clock_hz` ≤ `clk_sys/3` |
+| `ml_rp2_pio_rx_*` | PIO + DMA リング | X1/X2/X4/X8/X16、DVP8 | 外部 SCK をサンプリング。`clkdiv` 既定 1.0 |
+| `ml_rp2_native_tx_*` | ハードウェア SPI + DMA | X1（`word_bits` 8/16） | 任意で CS を Low 固定 |
+| `ml_rp2_native_rx_*` | ハードウェア SPI スレーブ + DMA リング | X1（`word_bits` 8/16） | CS ピン必須（外で Low 固定でも可） |
+
+- **幅の選び方**: PIO の `ml_rp2_pio_tx_cfg_t` / `ml_rp2_pio_rx_cfg_t` の `phy.iface` で
+  `ML_IF_SPI_X1`〜`ML_IF_SPI_X16` または `ML_IF_DVP8` を選ぶ。PIO は 1 プログラム 3 命令で、
+  1 シンボルごとにデータを出し、SCK をアクティブ→アイドルとトグルする。
+  SPI モード 0〜3 は `phy.spi_mode` の CPOL/CPHA で切り替える。
+- **PIO TX**: バイトを 32bit のシンボル列（X16 なら 16bit×2）へ詰め、64 ワードのステージから
+  DMA で PIO の TX FIFO へ流す。PIO は 1 ワード 32bit を必ず送り切るので、フレーム末の
+  32bit に満たない部分は `flush()` が 0 で詰める。受信側の PIO は 8bit（X16 は 16bit）ごとに
+  autopush し、DMA が 128 ワード（512 バイト境界合わせ）のリングへ書く。
+- **PIO RX**: 外部 SCK を PIO で待ち、サンプルエッジで `in pins, lanes` する。
+  PIO クロックは `clkdiv` で調整でき、外部 SCK より十分速くすること（目安は SCK 周期 ≥
+  4 PIO サイクル）。受信ワードは `poll()` でバイト列に直してユーザーのリングへ移す。
+  DVP8 は 8 本パラレル + PCLK として同じ PIO で受ける（HREF/VSYNC のゲートは PIO RX には無い。
+  必要ならソフトウェアポートを使う）。
+- **ネイティブ TX**: ハードウェア SPI をマスター送信専用で使い、256 バイトのステージから
+  DMA で SPI の TX FIFO へ流す。MISO 側の RX FIFO は `poll()` で読み捨てる。
+  `cs_pin` を指定すると初期化時に Low に固定する。
+- **ネイティブ RX**: ハードウェア SPI をスレーブ受信専用で使い、RX FIFO から DMA で
+  256 バイト境界のリングへ流す。`word_bits = 16` は 16bit フレームをそのまま受け、
+  上位バイト→下位バイトの順で 2 バイトに分ける。CS ピンは必須（ボードで Low 固定でも、
+  SPI の CSn に入るピンを渡すこと）。
+- **PIO とネイティブの混在**: どちらも同じバイトストリームなので、
+  送信をネイティブ X1・受信を PIO X1 のように混ぜてもよい。X2 以上は PIO を使う。
+  両方向で別々の SPI インスタンス（例: TX に spi0、RX に spi1）を用意すること。
+- **制約**: PIO のピンは 0..31 から選び、PIO の gpio base は 0 のまま。コンテキストは
+  static / グローバルに置く（PIO RX とネイティブ RX は DMA リング用に
+  512 / 256 バイト境界へ合わせた配列を持つ）。PIO RX のリングは
+  `ML_RP2_PIO_RX_RING_WORDS`、ネイティブ RX は `ML_RP2_NATIVE_RX_BUF_BYTES` で
+  2 のべき乗の範囲で変更できる。PIO 受信の DMA はリングへ上書きするので、
+  フロー制御線（RX_READY/TX_READY）を必ず使うか、ポーリング間隔を短くすること。
+- **フロー制御**: コアの `ml_flow_ops_t` に GPIO の `set_rx_ready` / `get_tx_ready` を渡す。
+  受信ドライバの `free_space()` は、ユーザーリングだけでなく DMA ワードリングと
+  未変換ワードも含めて空きを返す。
 
 ### CH32V（CH32V203 / CH32V307 など）
 
@@ -127,15 +159,30 @@ DVP8 は PCLK アイドル Low、立上りでデータを出す。
 
 ### AG32（AG32VF303CCT など）
 
-- AG32 は MCU と 2K LUT4 のファブリックが AHB/APB でつながっている。
-  Dual/Quad/Octo/X16 と DVP はファブリック側で作るのが本命。
-  ファブリックに送受信のシフタと FIFO（M9K 4 個 = 4KB）を置き、MCU は AHB 経由で
-  送信データを書き、受信リングを読む。
-- ファブリックの FIFO やフロー線の制御は `ml_tx_driver_t` / `ml_rx_driver_t` の
-  背後に隠す。MCU 側の `write()` は AHB の送信レジスタへ、`read()` は受信レジスタから。
-- 既存の 2 SPI ペリフェラルは X1 の送信/受信に使える。X16 は 16 本のファブリック I/O が要るので、
-  LQFP48 の 34 I/O とバックパックの他機能とのピン配分に注意（`docs` の会話メモ参照）。
-- ソフトウェアポートはファブリック経由の GPIO フックでそのまま動く。
+AG32 のファブリックに X1〜X16 の送受信 PHY を実装した RTL と、そのレジスタを叩く C ポートがある。
+詳細とレジスタ表・資源見積もりは [`rtl/ag32/README.md`](../rtl/ag32/README.md) を見ること。
+
+- RTL: `rtl/ag32/ml_ag32_fifo.sv`、`ml_ag32_packer.sv`、`ml_spi_tx_core.sv`、
+  `ml_spi_rx_core.sv`、`ml_ag32_tx_phy.sv`、`ml_ag32_rx_phy.sv`
+- C ポート: `include/mculink/ml_port_ag32.h`、`src/ports/ag32/ml_port_ag32.c`
+- パラメータ `WIDTH` は 1/2/4/8/16。TX PHY と RX PHY は別モジュールで、
+  それぞれに 16 ワードのレジスタバス（CTRL/CLKDIV/TXDATA/STATUS/LEVEL/CMD、
+  RX は RXTHRESH/RXDATA）を持つ。
+- MCU からファブリックのレジスタを読む/書くには `ml_ag32_bus_t` の
+  `read32` / `write32` コールバックを渡す。AGM の AHB/APB ブリッジや自作の
+  レジスタインタフェースに合わせて、32bit ワードアクセスの 2 関数を書くだけ。
+- TX PHY は FIFO と packer と送信コアを持ち、`TXDATA` にバイトを書くと
+  FIFO に積まれ、packer が WIDTH ビットのシンボルへ詰めて SCK を出す。
+  X16 の端数バイトは CMD の flush ビットで 0 詰めする。
+- RX PHY は外部 SCK を `clk` で 2 段同期してエッジを拾い、WIDTH 本のデータを
+  シンボルとして取り込んでバイトに直し、FIFO へ積む。FIFO レベルが
+  RXTHRESH 以下のとき `rx_ready_o` を High にする。TX PHY は `flow_enable` が
+  有効で `tx_ready_i` が Low の間、次のシンボルを始めない。
+- フロー制御線はファブリックの `rx_ready_o` / `tx_ready_i` を直結して使うので、
+  AG32 側のリンクでは `flow_ops` を省略してよい（相手側 MCU の GPIO フロー線と
+  そのままつなぐ）。
+- レーン配置はソフトウェアポートと同じ（MSB 先、lane k = bit k、
+  X16 は 1 バイト目が lane15..8）。SPI モードは 0〜3 をサポートする。
 
 ### AT32 / STM32 系
 

@@ -12,8 +12,9 @@ Dual / Quad / Octal / 16bit 幅（X16）の SPI 風転送と、8bit パラレル
 - オプションのハードウェアフロー制御 2 本（受信準備のしきい値にヒステリシス）
 - ソフトウェアポート（GPIO フック）を同梱。どの MCU でも GPIO 読み書きだけで全幅モードを試せる
 
-> 現状: コアとソフトウェアポートを実装済み。**ホストでのビルド確認のみ**で、実機・テストはまだありません。
-> 各 MCU の高速ポートは同じ `ml_tx_driver_ops_t` / `ml_rx_driver_ops_t` を実装して追加します。
+> 現状: コア、ソフトウェアポート、RP2040/RP2350 ポート（PIO とネイティブ SPI）、
+> AG32 ファブリック用 RTL（X1〜X16）と C レジスタポートを実装済み。
+> **ホスト / Pico SDK でのビルド確認のみ**で、実機・テストはまだありません。
 
 ## 設計の考え方
 
@@ -169,11 +170,21 @@ MCU ごとのポート実装は [`docs/ports.md`](docs/ports.md) を見る。
 ```
 include/mculink.h                 公開ヘッダの入口
 include/mculink/ml_*.h            型・フレーム・リンク・ポート・ソフトポート
+include/mculink/ml_port_rp2.h     RP2040/RP2350（PIO / ネイティブ SPI）
+include/mculink/ml_port_ag32.h    AG32 ファブリック PHY のレジスタポート
 src/core/                         CRC32、リング、フレーム、リンク状態機械
 src/ports/soft/                   ソフトウェア GPIO ポート（全幅 + DVP）
+src/ports/rp2/                    RP2040/RP2350 の PIO / ネイティブ SPI ポート
+src/ports/ag32/                   AG32 レジスタアクセス C ポート
+rtl/ag32/                         AG32 ファブリック用 RTL（X1〜X16）
 docs/protocol.md                  フレーム形式・状態機械・フロー制御
 docs/ports.md                     ポート契約と対象 MCU ごとの実装メモ
 ```
+
+RP2040/RP2350 ポートを使うときは Pico SDK のプロジェクトで
+`-DMCULINK_RP2_PORT=ON` にして `mculink_rp2` にリンクする。AG32 は
+`rtl/ag32/` の TX/RX PHY をファブリックへ置き、`ml_port_ag32.h` に
+32bit レジスタの read/write コールバックを渡す。
 
 ## ライセンス
 
